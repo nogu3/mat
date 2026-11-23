@@ -88,6 +88,8 @@ async fn concurrent_establishes_use_dedicated_sockets() {
             fabric_index: 1,
             issuer_index: 0,
         },
+        known: None,
+        known_grace: KNOWN_PEER_GRACE,
     };
 
     let (a, b) = tokio::join!(
@@ -166,6 +168,8 @@ async fn swapped_credentials_are_used_by_the_next_establish() {
             fabric_index: 1,
             issuer_index: 0,
         },
+        known: None,
+        known_grace: KNOWN_PEER_GRACE,
     };
 
     // `expect_err` は `Box<dyn NodeConn>: Debug` を要求してしまう（未実装）
