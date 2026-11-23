@@ -328,10 +328,13 @@ pub fn op_scope_id(cfg: &NativeConfig) -> Result<u32, MatError> {
 /// 資格情報から実確立器（mDNS 解決 → CASE）を作る（`Engine::build` の後半）。
 /// `creds.ipk_operational` を差し替えて渡せば別 epoch の IPK で CASE を張る
 /// 確立器になる（rotate-ipk の受理実証）。`scope_id` は `op_scope_id(cfg)`。
+/// `known` は最後に CASE が通ったアドレスの記憶で、渡すのは matd だけ
+/// （`mat` 単発と rotate-ipk は `None` — 設計ルール 4）。
 pub fn case_establisher(
     cfg: &NativeConfig,
     creds: FabricCredentials,
     resolver: Arc<dyn Resolver>,
+    known: Option<Arc<KnownPeers>>,
     scope_id: u32,
 ) -> Box<dyn Establisher> {
     Box::new(CaseEstablisher {
@@ -339,7 +342,7 @@ pub fn case_establisher(
         scope_id,
         resolver,
         cfg: cfg.clone(),
-        known: None,
+        known,
         known_grace: KNOWN_PEER_GRACE,
     })
 }
@@ -350,14 +353,17 @@ impl Engine {
     /// scope_id はプロセス寿命で不変。group egress の scope_id は送信時に
     /// self-heal する (issue #23 — otbr 再起動で wpan0 の ifindex が変わる)。
     pub async fn build(cfg: &NativeConfig) -> Result<Self, MatError> {
-        Self::build_with_resolver(cfg, Arc::new(OneShotResolver)).await
+        Self::build_with_resolver(cfg, Arc::new(OneShotResolver), None).await
     }
 
-    /// [`Self::build`] と同じだが、establish の mDNS 解決に使う [`Resolver`] を注入する
-    /// （matd が `CachingResolver` を渡す。`mat` 一発は `build` の OneShotResolver）。
+    /// [`Self::build`] と同じだが、establish の mDNS 解決に使う [`Resolver`] と、
+    /// 最後に CASE が通ったアドレスの記憶 [`KnownPeers`] を注入する（matd が
+    /// `CachingResolver` と `Some(..)` を渡す。`mat` 一発は `build` の
+    /// OneShotResolver と `None`）。
     pub async fn build_with_resolver(
         cfg: &NativeConfig,
         resolver: Arc<dyn Resolver>,
+        known: Option<Arc<KnownPeers>>,
     ) -> Result<Self, MatError> {
         let main_ini = cfg.store.join(mat_controller::kvs::MAIN_INI_FILE);
         let creds = load_fabric_credentials(cfg)?;
@@ -426,7 +432,7 @@ impl Engine {
         // build が bind する共有 UdpTransport は group multicast 送信専用。
         // op / 購読の unicast セッションはノードごとに専用ソケットを bind する
         // （監査#3 / 購読 spec）。
-        let establisher = case_establisher(cfg, creds, resolver, scope_id);
+        let establisher = case_establisher(cfg, creds, resolver, known, scope_id);
         Ok(Self {
             establisher,
             group: Some(group),

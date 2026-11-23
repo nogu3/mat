@@ -298,6 +298,22 @@ This repo ships two binaries from one install:
   cap are removed, silence deadline tears down immediately again, and raising
   `SILENCE_SLACK` (the issue's original hypothesis) is rejected by the same
   data. Design: `docs/superpowers/specs/2026-07-30-silence-probe-extension-removal-design.md`.
+- **Last-known peer address (1.41.0).** `matd` remembers, per node, the last
+  address CASE succeeded on (plus the MRP intervals used) in
+  `<store>/native_known_peers`, and tries it when the mDNS answer is stale or
+  missing — e.g. one Thread border router keeps advertising a node's old
+  address while the router holding the fresh SRP registration publishes none.
+  The node is alive at the remembered address, yet every new session (a
+  `matd` restart, a re-established session) failed until the registrations
+  were cleaned up. With an entry, the mDNS path appends the remembered address
+  as its last candidate, and a second path dials it after `KNOWN_PEER_GRACE`
+  (2 s) while a cache miss is still waiting — never two CASE attempts to the
+  same address; the first success wins. CASE authenticates the peer, so a
+  stale entry costs one wasted attempt, never a wrong device. Connecting
+  through an address the mDNS answer did not list logs a warning, so the
+  network fault stays visible. `mat` one-shot never reads or writes the file
+  (design rule 4). Design:
+  `docs/superpowers/specs/2026-11-23-matd-known-peer-fallback-design.md`.
 - **`matd status` (stability audit Tier 2 ⑥, 1.12.0).** A new socket admin op,
   `status`, exposes what the resident daemon is doing without shelling out to
   `ss -uanp` and inferring from socket counts. It is backed by `SubHealth`, a

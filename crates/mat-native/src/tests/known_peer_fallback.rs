@@ -110,6 +110,17 @@ fn store(dir: &tempfile::TempDir) -> Arc<KnownPeers> {
     Arc::new(KnownPeers::load(dir.path().join(KNOWN_PEERS_FILE)))
 }
 
+fn test_cfg() -> NativeConfig {
+    NativeConfig {
+        store: std::path::PathBuf::from("/nonexistent"),
+        iface: "lo".into(),
+        thread_iface: None,
+        group_egress: Default::default(),
+        fabric_index: 1,
+        issuer_index: 0,
+    }
+}
+
 fn establisher(
     f: &Fixture,
     resolver: ScriptedResolver,
@@ -120,14 +131,7 @@ fn establisher(
         creds: std::sync::RwLock::new(Arc::new(f.creds.clone())),
         scope_id: 0,
         resolver: Arc::new(resolver),
-        cfg: NativeConfig {
-            store: std::path::PathBuf::from("/nonexistent"),
-            iface: "lo".into(),
-            thread_iface: None,
-            group_egress: Default::default(),
-            fabric_index: 1,
-            issuer_index: 0,
-        },
+        cfg: test_cfg(),
         known,
         known_grace: grace,
     }
@@ -316,6 +320,25 @@ async fn first_success_is_remembered() {
     let known = store(&dir);
 
     let est = establisher(&f, answer_now(live), Some(known.clone()), KNOWN_PEER_GRACE);
+    est.establish(f.node).await.expect("establish via mDNS");
+    assert_eq!(known.recall(f.node), Some(known_at(live)));
+    responder.abort();
+}
+
+#[tokio::test]
+async fn case_establisher_passes_the_memory_through() {
+    let f = fixture();
+    let (live, responder) = live_responder(&f).await;
+    let dir = tempfile::tempdir().unwrap();
+    let known = store(&dir);
+
+    let est = case_establisher(
+        &test_cfg(),
+        f.creds.clone(),
+        Arc::new(answer_now(live)),
+        Some(known.clone()),
+        0,
+    );
     est.establish(f.node).await.expect("establish via mDNS");
     assert_eq!(known.recall(f.node), Some(known_at(live)));
     responder.abort();
