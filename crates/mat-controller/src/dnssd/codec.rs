@@ -1,4 +1,4 @@
-//! DNS ワイヤコーデック（RFC 1035 / RFC 6762）: 質問の符号化（QU ビット、
+//! DNS ワイヤコーデック（RFC 1035 / RFC 6762）: 質問の符号化（QU / QM、
 //! Known-Answer 分割）と応答の復号（名前圧縮、SRV/TXT/AAAA/PTR の `Record`）、
 //! AAAA 候補プールの上限付き fold、TXT の `key=value` 取り出し。
 //! ソケットは持たない純粋関数群 — `resolve` / `browse` / `cache` が共有する。
@@ -19,8 +19,23 @@ pub(super) fn push_name(out: &mut Vec<u8>, name: &str) {
 }
 
 /// One DNS query message (standard query, class IN) with the given
-/// (name, qtype) questions. mDNS conventionally uses id 0.
+/// (name, qtype) questions, each asking for a unicast reply (QU). For the
+/// one-shot paths: they bind 5353 right before asking, so their socket is the
+/// newest binder and the unicast reply reaches it. mDNS conventionally uses
+/// id 0.
 pub(super) fn encode_query(id: u16, questions: &[(&str, u16)]) -> Vec<u8> {
+    encode_query_with_class(id, questions, QU_CLASS_IN)
+}
+
+/// Same as [`encode_query`] but QM (unicast-response bit clear): responders
+/// answer by multicast, which every socket sharing 5353 receives. For the
+/// resident cache, whose long-lived socket stops being the newest binder once
+/// another mDNS stack on the host (re)binds 5353 (RFC 6762 §15.1).
+pub(super) fn encode_qm_query(id: u16, questions: &[(&str, u16)]) -> Vec<u8> {
+    encode_query_with_class(id, questions, CLASS_IN)
+}
+
+fn encode_query_with_class(id: u16, questions: &[(&str, u16)], qclass: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&[0, 0]); // flags
@@ -29,7 +44,7 @@ pub(super) fn encode_query(id: u16, questions: &[(&str, u16)]) -> Vec<u8> {
     for (name, qtype) in questions {
         push_name(&mut out, name);
         out.extend_from_slice(&qtype.to_be_bytes());
-        out.extend_from_slice(&QU_CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&qclass.to_be_bytes());
     }
     out
 }
@@ -415,6 +430,19 @@ mod tests {
                 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, // header: id 0, 1 question
                 1, b'a', 5, b'l', b'o', b'c', b'a', b'l', 0, // qname a.local
                 0, 33, 0x80, 1, // SRV, QU|IN (unicast-response bit set)
+            ]
+        );
+    }
+
+    #[test]
+    fn encodes_qm_srv_query_without_unicast_response_bit() {
+        let q = encode_qm_query(0, &[("a.local", TYPE_SRV)]);
+        assert_eq!(
+            q,
+            [
+                0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, // header: id 0, 1 question
+                1, b'a', 5, b'l', b'o', b'c', b'a', b'l', 0, // qname a.local
+                0, 33, 0, 1, // SRV, QM|IN (unicast-response bit clear)
             ]
         );
     }
