@@ -562,7 +562,7 @@ pub struct KvsTxn {
     _lock: std::fs::File,
 }
 
-pub(crate) mod fs_util;
+pub mod fs_util;
 
 /// sidecar `<path>.lock` を advisory flock する（[`fs_util::take_lock`]）。
 /// `open` / `create` 共通。競合は `KvsError::Locked`。

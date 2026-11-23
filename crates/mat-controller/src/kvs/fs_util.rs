@@ -47,7 +47,7 @@ pub(crate) fn take_lock(path: &Path) -> io::Result<std::fs::File> {
 /// tmp は残骸（前回クラッシュの 0644 等）を消してから `create_new`
 /// （O_EXCL — symlink / hard link 残骸を辿らない）+ mode 0600 で作り直し、
 /// fd に 0600 を明示設定する（umask に依らず rename 後の本体が必ず 0600）。
-pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");

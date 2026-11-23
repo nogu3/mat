@@ -22,6 +22,7 @@ mod errmap;
 pub mod group;
 pub mod group_settings;
 pub mod iface_select;
+pub mod known_peers;
 pub mod op;
 pub mod ops;
 pub mod resolver;
@@ -30,6 +31,7 @@ pub mod runner;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use known_peers::{KnownPeer, KnownPeers, KNOWN_PEERS_FILE, KNOWN_PEER_GRACE};
 pub use op::{arg_value_to_tlv, encode_command_fields, put_value};
 pub use resolver::{CachingResolver, OneShotResolver, Resolver, CACHE_MISS_TIMEOUT};
 
