@@ -94,13 +94,15 @@ impl std::fmt::Debug for NativeBackend {
 impl NativeBackend {
     /// KVS から資格情報を1回読み、NOC を自己発行し、UDP transport を bind、
     /// iface の scope_id を解決して実確立器を構築する（Resolver は注入 — matd は
-    /// CachingResolver を渡す）。プロセス寿命で不変。
+    /// CachingResolver を渡す）。`known` は最後に CASE が通ったアドレスの記憶
+    /// （matd は起動時に読み込んだものを渡す）。プロセス寿命で不変。
     pub async fn build_with_resolver(
         cfg: &NativeConfig,
         resolver: std::sync::Arc<dyn mat_native::Resolver>,
+        known: Option<std::sync::Arc<mat_native::KnownPeers>>,
     ) -> Result<Self, MatError> {
         Ok(Self::from_engine(
-            mat_native::Engine::build_with_resolver(cfg, resolver).await?,
+            mat_native::Engine::build_with_resolver(cfg, resolver, known).await?,
         ))
     }
 
@@ -703,7 +705,7 @@ mod tests {
             fabric_index: 1,
             issuer_index: 0,
         };
-        let r = NativeBackend::build_with_resolver(&cfg, resolver).await;
+        let r = NativeBackend::build_with_resolver(&cfg, resolver, None).await;
         assert!(r.is_err()); // KVS 不在で store_missing。型結線が通ることが要点。
     }
 }

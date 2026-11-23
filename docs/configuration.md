@@ -10,6 +10,14 @@ INI form — group keysets, operational credentials, the group-send counter;
 `mat` is its sole reader/writer). **It is never committed** (excluded by
 `.gitignore`).
 
+`matd` (never `mat`) also writes `native_known_peers` to the store: for each
+node, the last address CASE succeeded on and the MRP intervals it used. When a
+node's mDNS answer is stale or missing — for example, a Thread border router
+still advertising an old address — `matd` tries that address as well, and logs
+a warning when it connects through it. The file is machine-written (`0600`,
+tmp+rename); delete it to start over. An absent file just means nothing is
+remembered yet.
+
 The store holds the Root CA private key and the IPK in plaintext, so `mat`
 writes every store file owner-only (`0600`, regardless of umask — each write is
 a tmp+rename replace, so the mode is re-applied every time) and creates a

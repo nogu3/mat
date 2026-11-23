@@ -5,6 +5,7 @@
 //! チャネルの寿命管理（毎回確立→破棄 or per-node warm 保持）は上位に委ねる。
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ mod errmap;
 pub mod group;
 pub mod group_settings;
 pub mod iface_select;
+pub mod known_peers;
 pub mod op;
 pub mod ops;
 pub mod resolver;
@@ -30,6 +32,7 @@ pub mod runner;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use known_peers::{KnownPeer, KnownPeers, KNOWN_PEERS_FILE, KNOWN_PEER_GRACE};
 pub use op::{arg_value_to_tlv, encode_command_fields, put_value};
 pub use resolver::{CachingResolver, OneShotResolver, Resolver, CACHE_MISS_TIMEOUT};
 
@@ -325,10 +328,13 @@ pub fn op_scope_id(cfg: &NativeConfig) -> Result<u32, MatError> {
 /// 資格情報から実確立器（mDNS 解決 → CASE）を作る（`Engine::build` の後半）。
 /// `creds.ipk_operational` を差し替えて渡せば別 epoch の IPK で CASE を張る
 /// 確立器になる（rotate-ipk の受理実証）。`scope_id` は `op_scope_id(cfg)`。
+/// `known` は最後に CASE が通ったアドレスの記憶で、渡すのは matd だけ
+/// （`mat` 単発と rotate-ipk は `None` — 設計ルール 4）。
 pub fn case_establisher(
     cfg: &NativeConfig,
     creds: FabricCredentials,
     resolver: Arc<dyn Resolver>,
+    known: Option<Arc<KnownPeers>>,
     scope_id: u32,
 ) -> Box<dyn Establisher> {
     Box::new(CaseEstablisher {
@@ -336,6 +342,8 @@ pub fn case_establisher(
         scope_id,
         resolver,
         cfg: cfg.clone(),
+        known,
+        known_grace: KNOWN_PEER_GRACE,
     })
 }
 
@@ -345,14 +353,17 @@ impl Engine {
     /// scope_id はプロセス寿命で不変。group egress の scope_id は送信時に
     /// self-heal する (issue #23 — otbr 再起動で wpan0 の ifindex が変わる)。
     pub async fn build(cfg: &NativeConfig) -> Result<Self, MatError> {
-        Self::build_with_resolver(cfg, Arc::new(OneShotResolver)).await
+        Self::build_with_resolver(cfg, Arc::new(OneShotResolver), None).await
     }
 
-    /// [`Self::build`] と同じだが、establish の mDNS 解決に使う [`Resolver`] を注入する
-    /// （matd が `CachingResolver` を渡す。`mat` 一発は `build` の OneShotResolver）。
+    /// [`Self::build`] と同じだが、establish の mDNS 解決に使う [`Resolver`] と、
+    /// 最後に CASE が通ったアドレスの記憶 [`KnownPeers`] を注入する（matd が
+    /// `CachingResolver` と `Some(..)` を渡す。`mat` 一発は `build` の
+    /// OneShotResolver と `None`）。
     pub async fn build_with_resolver(
         cfg: &NativeConfig,
         resolver: Arc<dyn Resolver>,
+        known: Option<Arc<KnownPeers>>,
     ) -> Result<Self, MatError> {
         let main_ini = cfg.store.join(mat_controller::kvs::MAIN_INI_FILE);
         let creds = load_fabric_credentials(cfg)?;
@@ -421,7 +432,7 @@ impl Engine {
         // build が bind する共有 UdpTransport は group multicast 送信専用。
         // op / 購読の unicast セッションはノードごとに専用ソケットを bind する
         // （監査#3 / 購読 spec）。
-        let establisher = case_establisher(cfg, creds, resolver, scope_id);
+        let establisher = case_establisher(cfg, creds, resolver, known, scope_id);
         Ok(Self {
             establisher,
             group: Some(group),
@@ -457,6 +468,11 @@ struct CaseEstablisher {
     scope_id: u32,
     resolver: Arc<dyn Resolver>,
     cfg: NativeConfig,
+    /// 最後に CASE が通ったアドレスの記憶。渡すのは matd だけ（`mat` 単発と
+    /// rotate-ipk は `None` — 設計ルール 4）。
+    known: Option<Arc<KnownPeers>>,
+    /// 覚えたアドレスの経路を起動するまでの猶予（本番は [`KNOWN_PEER_GRACE`]）。
+    known_grace: Duration,
 }
 
 impl CaseEstablisher {
@@ -499,16 +515,17 @@ impl CaseEstablisher {
         // が一括して行う。
         let creds = self.creds();
         let cfid = compressed_fabric_id(&creds.root_public_key, creds.fabric_id);
-        let resolved = self
-            .resolver
-            .resolve(self.scope_id, cfid, node_id, RESOLVE_TIMEOUT)
-            .await
-            .map_err(|e| map_resolve_err(node_id, e))?;
-        let mrp = resolved.mrp_config();
-        let peers: Vec<SocketAddr> = resolved.socket_addrs(self.scope_id);
-        let est = case::establish_any(&peers, &creds, node_id, &mrp, case::RACE_STAGGER)
-            .await
-            .map_err(|e| map_establish_err(node_id, role, e))?;
+        let known = self.known.as_ref().and_then(|k| k.recall(node_id));
+        let (est, mrp) = match known {
+            None => self.establish_via_mdns(&creds, cfid, node_id, role).await?,
+            Some(k) => {
+                self.establish_with_known(&creds, cfid, node_id, role, k)
+                    .await?
+            }
+        };
+        if let Some(store) = &self.known {
+            remember_peer(store, node_id, est.peer, &mrp);
+        }
         // local port は実機切り分け（ss -uanp / tcpdump 突合）の鍵なので
         // 確立ごとに可視化する（op / 購読で同形）。
         tracing::info!(
@@ -523,6 +540,194 @@ impl CaseEstablisher {
             mrp,
         })
     }
+
+    /// 覚えたアドレスが無いときの経路（従来どおり）: mDNS 解決 → 候補の
+    /// staggered race。
+    async fn establish_via_mdns(
+        &self,
+        creds: &FabricCredentials,
+        cfid: [u8; 8],
+        node_id: u64,
+        role: EstablishRole,
+    ) -> Result<(case::Established, MrpConfig), MatError> {
+        let resolved = self
+            .resolver
+            .resolve(self.scope_id, cfid, node_id, RESOLVE_TIMEOUT)
+            .await
+            .map_err(|e| map_resolve_err(node_id, e))?;
+        let mrp = resolved.mrp_config();
+        let peers: Vec<SocketAddr> = resolved.socket_addrs(self.scope_id);
+        let est = case::establish_any(&peers, creds, node_id, &mrp, case::RACE_STAGGER)
+            .await
+            .map_err(|e| map_establish_err(node_id, role, e))?;
+        Ok((est, mrp))
+    }
+
+    /// 覚えたアドレスがあるときの経路（spec 2026-11-23-matd-known-peer-fallback
+    /// 「決めたこと 4」）。mDNS の経路を先に、覚えたアドレスの経路を
+    /// `known_grace` 後（mDNS の経路が先に失敗したら即）に起動し、先に成功した
+    /// ほうを使う。同じアドレスへ二重に CASE しない。
+    async fn establish_with_known(
+        &self,
+        creds: &FabricCredentials,
+        cfid: [u8; 8],
+        node_id: u64,
+        role: EstablishRole,
+        known: KnownPeer,
+    ) -> Result<(case::Established, MrpConfig), MatError> {
+        let known_addr = known.socket_addr(self.scope_id);
+        // 2 経路は race_staggered の 1 つの future の中で順に poll されるので、
+        // フラグの判定と記録の間に相手の経路が割り込むことは無い。
+        let known_started = AtomicBool::new(false);
+        let mdns_covers_known = AtomicBool::new(false);
+        let mdns_listed_known = AtomicBool::new(false);
+        let outcome = mat_controller::race::race_staggered(
+            vec![Route::Mdns, Route::Known],
+            self.known_grace,
+            |route| {
+                let known_started = &known_started;
+                let mdns_covers_known = &mdns_covers_known;
+                let mdns_listed_known = &mdns_listed_known;
+                async move {
+                    match route {
+                        Route::Mdns => {
+                            let resolved = self
+                                .resolver
+                                .resolve(self.scope_id, cfid, node_id, RESOLVE_TIMEOUT)
+                                .await
+                                .map_err(|e| PathErr::Failed(map_resolve_err(node_id, e)))?;
+                            let mrp = resolved.mrp_config();
+                            let listed = resolved.socket_addrs(self.scope_id);
+                            mdns_listed_known
+                                .store(listed.contains(&known_addr), Ordering::Relaxed);
+                            let started = known_started.load(Ordering::Relaxed);
+                            if !started {
+                                mdns_covers_known.store(true, Ordering::Relaxed);
+                            }
+                            let peers = mdns_candidates(listed, known_addr, started);
+                            if peers.is_empty() {
+                                return Err(PathErr::Yielded);
+                            }
+                            let est = case::establish_any(
+                                &peers,
+                                creds,
+                                node_id,
+                                &mrp,
+                                case::RACE_STAGGER,
+                            )
+                            .await
+                            .map_err(|e| PathErr::Failed(map_establish_err(node_id, role, e)))?;
+                            Ok((est, mrp))
+                        }
+                        Route::Known => {
+                            if mdns_covers_known.load(Ordering::Relaxed) {
+                                return Err(PathErr::Yielded);
+                            }
+                            known_started.store(true, Ordering::Relaxed);
+                            let mrp = known.mrp_config();
+                            let est = case::establish_any(
+                                &[known_addr],
+                                creds,
+                                node_id,
+                                &mrp,
+                                case::RACE_STAGGER,
+                            )
+                            .await
+                            .map_err(|e| PathErr::Failed(map_establish_err(node_id, role, e)))?;
+                            Ok((est, mrp))
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        match outcome {
+            Ok((_, (est, mrp))) => {
+                if est.peer == known_addr && !mdns_listed_known.load(Ordering::Relaxed) {
+                    tracing::warn!(
+                        node_id,
+                        peer = %est.peer,
+                        "{} connected via last-known address; mDNS answer was missing or did not list it",
+                        role.log_label()
+                    );
+                }
+                Ok((est, mrp))
+            }
+            Err(mut errors) => {
+                // race_staggered は起動順（= [Mdns, Known]）で返す。
+                let known_err = errors.pop().unwrap_or(PathErr::Yielded);
+                let mdns_err = errors.pop().unwrap_or(PathErr::Yielded);
+                Err(known_race_error(mdns_err, known_err, known_addr))
+            }
+        }
+    }
+}
+
+/// 覚えたアドレスがあるときに走らせる 2 経路。
+enum Route {
+    Mdns,
+    Known,
+}
+
+/// 2 経路それぞれの失敗。`Yielded` は「もう片方が同じアドレスを受け持って
+/// いるので何もしなかった」。
+pub(crate) enum PathErr {
+    Failed(MatError),
+    Yielded,
+}
+
+/// mDNS の経路の候補。覚えたアドレスの経路がまだなら覚えたアドレスを最後に
+/// 足し（既にあれば足さない）、始まっていたら外す（同じアドレスへ二重に
+/// CASE しない）。
+pub(crate) fn mdns_candidates(
+    mut resolved: Vec<SocketAddr>,
+    known: SocketAddr,
+    known_started: bool,
+) -> Vec<SocketAddr> {
+    if known_started {
+        resolved.retain(|a| *a != known);
+    } else if !resolved.contains(&known) {
+        resolved.push(known);
+    }
+    resolved
+}
+
+/// 2 経路とも失敗したときに返すエラー。mDNS の経路の種別を保ち（既存の分類と
+/// 再試行の判断を変えない）、覚えたアドレスの失敗は detail に足す。
+pub(crate) fn known_race_error(mdns: PathErr, known: PathErr, known_addr: SocketAddr) -> MatError {
+    match (mdns, known) {
+        (PathErr::Failed(mut m), PathErr::Failed(k)) => {
+            m.detail = format!(
+                "{}; last-known address {known_addr}: {}",
+                m.detail, k.detail
+            );
+            m
+        }
+        (PathErr::Failed(m), PathErr::Yielded) => m,
+        (PathErr::Yielded, PathErr::Failed(k)) => k,
+        (PathErr::Yielded, PathErr::Yielded) => MatError::new(
+            ErrorKind::Other,
+            "native: establish: neither the mDNS answer nor the last-known address was tried",
+        ),
+    }
+}
+
+/// 成功した相手を覚え、変わっていればファイルへ書き出す。書き出しは
+/// `spawn_blocking` に出して op を待たせない。失敗は warn だけ（メモリには
+/// 残るので、この matd が動いている間は効く）。
+fn remember_peer(store: &Arc<KnownPeers>, node_id: u64, peer: SocketAddr, mrp: &MrpConfig) {
+    let Some(entry) = KnownPeer::from_established(peer, mrp) else {
+        return;
+    };
+    if !store.remember(node_id, entry) {
+        return;
+    }
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = store.persist() {
+            tracing::warn!(error = %e, "known peers: cannot write the file; keeping it in memory only");
+        }
+    });
 }
 
 /// reload の identity 照合: fabric_id / node_id / root 公開鍵が起動時と違う

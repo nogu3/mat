@@ -197,6 +197,7 @@ pub async fn run(cfg: &NativeConfig, p: &RotateIpkParams) -> Result<RotateOutcom
             &cfg,
             c,
             Arc::clone(&resolver),
+            None,
             scope_id,
         ))
     };

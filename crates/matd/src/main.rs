@@ -195,7 +195,18 @@ async fn serve_daemon(cli: Cli) -> Result<(), MatError> {
             }
         };
 
-    let native = match matd::native::NativeBackend::build_with_resolver(&cfg, resolver).await {
+    // 最後に CASE が通ったアドレスの記憶（spec 2026-11-23-matd-known-peer-fallback）。
+    // 無ければ空で始める。mDNS の答えが古い・無いノードは、このアドレスでも張る。
+    let known = std::sync::Arc::new(mat_native::KnownPeers::load(
+        store_path.join(mat_native::KNOWN_PEERS_FILE),
+    ));
+    tracing::info!(
+        nodes = known.len(),
+        "matd: last-known peer addresses loaded"
+    );
+    let native = match matd::native::NativeBackend::build_with_resolver(&cfg, resolver, Some(known))
+        .await
+    {
         Ok(b) => {
             tracing::info!(%iface, thread_iface = ?thread_iface, group_egress = ?cli.group_egress, fabric_index = cli.fabric_index, "native backend enabled");
             server::NativeState::Ready(Box::new(b))

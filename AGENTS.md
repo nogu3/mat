@@ -89,6 +89,11 @@ backend maps its transport/IM outcomes to `3`/`4`/`5`/`6`, falling back to
   (staggered race, 500 ms, one UDP socket per candidate). Never reintroduce
   a sequential `for peer in peers { case::establish }` loop in `mat-native`
   or the live tests.
+- `matd` (never `mat`) keeps `<store>/native_known_peers`: per node, the last
+  address CASE succeeded on. When the mDNS answer is stale or missing it also
+  dials that address (`mat-native::known_peers`, raced against the mDNS path
+  through `race_staggered`). Machine-written, safe to delete; absent = start
+  empty. Do not extend it to `mat` (design rule 4).
 - The interface is **auto-detected** every run (up/multicast/non-loopback/
   non-point-to-point with an IPv6 link-local address; exactly one candidate or a
   hard `other` error). `MAT_IFACE` / `MAT_MATD_IFACE` override it; `matd` refuses

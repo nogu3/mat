@@ -1,4 +1,5 @@
 mod dedicated_op_socket;
+mod known_peer_fallback;
 
 use super::*;
 
@@ -413,6 +414,8 @@ fn case_establisher_swap_reports_ipk_change() {
             fabric_index: 1,
             issuer_index: 0,
         },
+        known: None,
+        known_grace: KNOWN_PEER_GRACE,
     };
     // 同じ IPK → false、違う IPK → true、その後は新しい値が見える。
     assert!(!est.swap_credentials(fake_creds([0xCC; 16], 1, 2, [0xAA; 65])));
@@ -437,6 +440,8 @@ fn case_establisher_reload_maps_missing_store_to_store_missing() {
             fabric_index: 1,
             issuer_index: 0,
         },
+        known: None,
+        known_grace: KNOWN_PEER_GRACE,
     };
     let err = est.reload_credentials().unwrap_err();
     assert_eq!(err.kind, ErrorKind::StoreMissing);
@@ -471,6 +476,8 @@ fn establisher_over_store(creds_cfg: &NativeConfig, reload_cfg: &NativeConfig) -
         scope_id: 0,
         resolver: Arc::new(OneShotResolver),
         cfg: reload_cfg.clone(),
+        known: None,
+        known_grace: KNOWN_PEER_GRACE,
     }
 }
 
