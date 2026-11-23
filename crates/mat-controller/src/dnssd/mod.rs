@@ -60,14 +60,13 @@ const TYPE_AAAA: u16 = 28;
 const TYPE_SRV: u16 = 33;
 const CLASS_IN: u16 = 0x0001;
 /// QU (unicast-response) bit — top bit of the qclass field (RFC 6762 §5.4).
-/// Set on every question we send: this resolver is a one-shot querier bound to
-/// an ephemeral port (not 5353) and never joins the ff02::fb multicast group,
-/// so it can only receive *unicast* replies. Without QU, real responders (an
-/// OTBR mDNS advertising proxy, observed on the wire 2026-07-19) answer a QM
-/// query via multicast to ff02::fb, which our ephemeral socket never sees —
-/// the resolve then times out even though avahi/chip-tool (which join the
-/// group and set QU) resolve the same instance. QU explicitly requests the
-/// unicast reply this design already assumes.
+/// The one-shot paths (`resolve` / `browse`) set it on every question
+/// (`codec::encode_query`): they bind 5353 right before asking, so their
+/// socket is the newest binder and a unicast reply reaches it (see
+/// [`bind_mdns_socket`]). The resident cache asks QM instead
+/// (`codec::encode_qm_query`): its long-lived socket stops being the newest
+/// binder once another mDNS stack on the host (re)binds 5353, and a unicast
+/// reply then lands on that stack (RFC 6762 §15.1; observed 2026-11-22).
 const QU_CLASS_IN: u16 = 0x8000 | CLASS_IN;
 /// Matter spec §4.12.8: SESSION_IDLE_INTERVAL default and ceiling (ms).
 const MRP_DEFAULT_IDLE_MS: u32 = 500;
@@ -161,7 +160,13 @@ pub fn iface_index(name: &str) -> std::io::Result<u32> {
 /// proxy, captured on the wire 2026-08-05 — honors QU and answers by
 /// unicast. Concurrent resolvers must therefore share one socket
 /// ([`resolve_operational_many`]); per-node sockets silently lose answers
-/// to whichever socket bound last (audit ⑩'s real mechanism).
+/// to whichever socket bound last (audit ⑩'s real mechanism). The same rule
+/// bites a long-lived socket: the resident cache (`cache`) stops being the
+/// newest binder as soon as another mDNS stack on the host (avahi, an OTBR
+/// agent) restarts and rebinds 5353, and the QU answers meant for it then
+/// land on that stack (observed on the wire 2026-11-22). The cache therefore
+/// asks QM and takes the multicast answer that every bound socket receives
+/// (RFC 6762 §15.1).
 ///
 /// Outgoing multicast is pinned to the interface — `sin6_scope_id` alone can
 /// leak a datagram out a VPN interface (see `transport.rs`) — with hop limit

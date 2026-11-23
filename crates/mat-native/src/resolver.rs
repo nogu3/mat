@@ -40,7 +40,8 @@ impl Resolver for OneShotResolver {
 
 /// matd 用リゾルバ: 常駐 mDNS キャッシュ（[`dnssd::OperationalCache`]）を参照し、
 /// ヒットは即返し、ミス時は provoke してリスナの次アナウンスを
-/// `CACHE_MISS_TIMEOUT` まで待つ。establish から渡される `timeout`（8s）ではなく
+/// `CACHE_MISS_TIMEOUT` まで待つ。待つ間は provoke を 1 秒から倍々で出し直す
+/// （`PROVOKE_FIRST_GAP`）。establish から渡される `timeout`（8s）ではなく
 /// この内部定数を使う理由は spec 参照（`mat` 一発を無変更に保つため窓を分離）。
 pub struct CachingResolver {
     cache: dnssd::OperationalCache,
@@ -50,6 +51,10 @@ pub struct CachingResolver {
 pub const CACHE_MISS_TIMEOUT: Duration = Duration::from_secs(35);
 /// キャッシュ充填の poll 間隔（Notify を使わず単純 poll で取りこぼしを防ぐ）。
 const CACHE_POLL: Duration = Duration::from_millis(500);
+/// ミスの間に provoke を出し直す最初の間隔。以後は倍々で、依頼は 0・1・3・7・
+/// 15・31 秒になる（RFC 6762 §5.2: 最初の 2 回は 1 秒以上空け、間隔は 2 倍以上
+/// ずつ延ばす）。問い合わせの multicast が Wi-Fi で 1 回落ちても窓を無駄にしない。
+const PROVOKE_FIRST_GAP: Duration = Duration::from_secs(1);
 
 impl CachingResolver {
     pub fn new(cache: dnssd::OperationalCache) -> Self {
@@ -74,12 +79,21 @@ impl Resolver for CachingResolver {
             return Ok(n);
         }
         // ミス: listener に provoke クエリを依頼し、次アナウンス/応答を待つ。
+        // 待つ間は依頼を 1 秒から倍々で出し直す（PROVOKE_FIRST_GAP）。
         self.cache.request(instance.clone());
         let deadline = tokio::time::Instant::now() + CACHE_MISS_TIMEOUT;
+        let mut gap = PROVOKE_FIRST_GAP;
+        let mut next_provoke = tokio::time::Instant::now() + gap;
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(CACHE_POLL).await;
             if let Some(n) = self.cache.get(&instance) {
                 return Ok(n);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= next_provoke {
+                self.cache.request(instance.clone());
+                gap *= 2;
+                next_provoke = now + gap;
             }
         }
         Err(dnssd::DnssdError::Timeout { instance })
@@ -184,6 +198,82 @@ mod tests {
             .await
             .expect("fill");
         assert_eq!(n.port, 5541);
+    }
+
+    /// listener 相当: 依頼を受信端から読み、`start` からの経過を記録する。
+    fn record_requests(
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+        start: tokio::time::Instant,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<Duration>>> {
+        let times = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = times.clone();
+        tokio::spawn(async move {
+            while rx.recv().await.is_some() {
+                sink.lock().unwrap().push(start.elapsed());
+            }
+        });
+        times
+    }
+
+    fn secs(v: &[u64]) -> Vec<Duration> {
+        v.iter().map(|s| Duration::from_secs(*s)).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caching_resolver_reprovokes_with_doubling_gaps() {
+        use mat_controller::dnssd;
+        let (cache, rx) = dnssd::OperationalCache::new();
+        let start = tokio::time::Instant::now();
+        let times = record_requests(rx, start);
+        let r = CachingResolver::new(cache);
+        let out = r.resolve(1, [0xAB; 8], 9, Duration::from_secs(8)).await;
+        assert!(matches!(out, Err(dnssd::DnssdError::Timeout { .. })));
+        assert_eq!(start.elapsed(), CACHE_MISS_TIMEOUT);
+        tokio::task::yield_now().await;
+        assert_eq!(*times.lock().unwrap(), secs(&[0, 1, 3, 7, 15, 31]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caching_resolver_stops_reprovoking_once_filled() {
+        use mat_controller::dnssd;
+        let (cache, rx) = dnssd::OperationalCache::new();
+        let start = tokio::time::Instant::now();
+        let times = record_requests(rx, start);
+        let inst = dnssd::operational_instance(&[0xAB; 8], 7) + "._matter._tcp.local";
+        let filler = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            filler.insert(
+                inst,
+                dnssd::ResolvedNode {
+                    port: 5541,
+                    addresses: vec!["fd00::2".parse().unwrap()],
+                    session_idle_interval_ms: None,
+                    session_active_interval_ms: None,
+                },
+                Duration::from_secs(60),
+            );
+        });
+        let r = CachingResolver::new(cache);
+        let n = r
+            .resolve(1, [0xAB; 8], 7, Duration::from_secs(8))
+            .await
+            .expect("fill");
+        assert_eq!(n.port, 5541);
+        tokio::task::yield_now().await;
+        assert_eq!(*times.lock().unwrap(), secs(&[0, 1]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caching_resolver_times_out_without_listener() {
+        use mat_controller::dnssd;
+        let (cache, rx) = dnssd::OperationalCache::new();
+        drop(rx);
+        let start = tokio::time::Instant::now();
+        let r = CachingResolver::new(cache);
+        let out = r.resolve(1, [0xAB; 8], 9, Duration::from_secs(8)).await;
+        assert!(matches!(out, Err(dnssd::DnssdError::Timeout { .. })));
+        assert_eq!(start.elapsed(), CACHE_MISS_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

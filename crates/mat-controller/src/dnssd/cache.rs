@@ -12,7 +12,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::codec::{encode_query, parse_message, RData, Record};
+use super::codec::{encode_qm_query, parse_message, RData, Record};
 use super::{bind_mdns_socket, is_link_local, mdns_dest, ResolvedNode, TYPE_SRV, TYPE_TXT};
 
 /// キャッシュ上限（偽装 flood でメモリを伸ばさない — MAX_INSTANCES と同思想）。
@@ -247,8 +247,17 @@ fn fold_operational_into_cache(
     }
 }
 
+/// provoke クエリ（instance の SRV+TXT）。QM で聞く: 常駐ソケットは、あとから
+/// 5353 を bind する他プロセス（avahi や OTBR の再起動）より古くなり、QU の
+/// unicast 応答はそちらに届いてしまう（RFC 6762 §15.1、2026-11-22 実機で確認）。
+/// multicast 応答なら 5353 を共有する全ソケットに届く。
+fn provoke_query(instance: &str) -> Vec<u8> {
+    encode_qm_query(0, &[(instance, TYPE_SRV), (instance, TYPE_TXT)])
+}
+
 /// operational レコードを常駐で受信・畳み込みキャッシュを温める。matd が起動時に
-/// spawn する。provoke リクエスト受信時はその instance の SRV+TXT クエリを送出。
+/// spawn する。provoke リクエスト受信時はその instance の SRV+TXT クエリを QM で
+/// 送出（[`provoke_query`]）。
 /// I/O エラー・パース失敗では落とさず継続する（listener はプロセス寿命）。
 async fn run_operational_cache(
     sock: UdpSocket,
@@ -271,8 +280,7 @@ async fn run_operational_cache(
                 match req {
                     // instance は "<CFID>-<NodeId>._matter._tcp.local"。
                     Some(instance) => {
-                        let q = encode_query(0, &[(instance.as_str(), TYPE_SRV), (instance.as_str(), TYPE_TXT)]);
-                        let _ = sock.send_to(&q, dest).await;
+                        let _ = sock.send_to(&provoke_query(&instance), dest).await;
                     }
                     // 全 sender が drop（= 実質プロセス終了時のみ）。
                     None => return,
@@ -414,6 +422,15 @@ mod tests {
         let (cache, mut rx) = OperationalCache::new();
         cache.request("x._matter._tcp.local".into());
         assert_eq!(rx.try_recv().unwrap(), "x._matter._tcp.local");
+    }
+
+    #[test]
+    fn provoke_query_asks_srv_and_txt_as_qm() {
+        let inst = "0000000000000000-0000000000000005._matter._tcp.local";
+        assert_eq!(
+            provoke_query(inst),
+            encode_qm_query(0, &[(inst, TYPE_SRV), (inst, TYPE_TXT)])
+        );
     }
 
     /// `resolve_operational` の `eq_ignore_ascii_case` 規律とキャッシュを揃える
